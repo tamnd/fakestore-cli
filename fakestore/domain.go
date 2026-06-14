@@ -2,8 +2,10 @@ package fakestore
 
 import (
 	"context"
-	"net/url"
+	"fmt"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/tamnd/any-cli/kit"
 	"github.com/tamnd/any-cli/kit/errs"
@@ -15,31 +17,28 @@ import (
 //	import _ "github.com/tamnd/fakestore-cli/fakestore"
 //
 // exactly as a database/sql program enables a driver with `import _
-// "github.com/lib/pq"`. The init below registers it; the host then dereferences
-// fakestore:// URIs by routing to the operations Register installs. The same
-// Domain also builds the standalone fakestore binary (see cli.NewApp), so the
-// binary and a host share one source of truth.
-//
-// This is the scaffold's starting point: one resource type, "page", served by a
-// resolver op and a list op. Add your real types here as you model the site.
+// "github.com/lib/pq"`. The init below registers it; the host then
+// dereferences fakestore:// URIs by routing to the operations Register
+// installs. The same Domain also builds the standalone fakestore binary
+// (see cli.NewApp), so the binary and a host share one source of truth.
 func init() { kit.Register(Domain{}) }
 
 // Domain is the fakestore driver. It carries no state; the per-run client is
 // built by the factory Register hands kit.
 type Domain struct{}
 
-// Info describes the scheme, the hostnames a pasted link is matched against, and
-// the identity reused for the binary's help and version.
+// Info describes the scheme, the hostnames a pasted link is matched against,
+// and the identity reused for the binary's help and version.
 func (Domain) Info() kit.DomainInfo {
 	return kit.DomainInfo{
 		Scheme: "fakestore",
 		Hosts:  []string{Host},
 		Identity: kit.Identity{
 			Binary: "fakestore",
-			Short:  "A command line for fakestore.",
-			Long: `A command line for fakestore.
+			Short:  "A command line for the FakeStore API.",
+			Long: `A command line for the FakeStore API (fakestoreapi.com).
 
-fakestore reads public fakestore data over plain HTTPS, shapes it into
+fakestore reads public FakeStore data over plain HTTPS, shapes it into
 clean records, and prints output that pipes into the rest of your tools. No API
 key, nothing to run alongside it.`,
 			Site: Host,
@@ -48,28 +47,31 @@ key, nothing to run alongside it.`,
 	}
 }
 
-// Register installs the client factory and every operation onto app. A resolver
-// op (Single) names its own record type and answers `ant get`; a List op
-// enumerates a parent resource's members and answers `ant ls`.
+// Register installs the client factory and every operation onto app.
 func (Domain) Register(app *kit.App) {
 	app.SetClient(newClient)
 
-	// Resolver op: one record per id, the home of `fakestore page` and
-	// `ant get fakestore://page/<id>`.
-	kit.Handle(app, kit.OpMeta{Name: "page", Group: "read", Single: true,
-		Summary: "Fetch a page by path or URL", URIType: "page", Resolver: true,
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, getPage)
+	// products: list products with optional limit, sort, and category filters.
+	kit.Handle(app, kit.OpMeta{
+		Name: "products", Group: "read", List: true,
+		Summary: "List products", URIType: "product",
+	}, listProducts)
 
-	// List op: members of a page, the home of `fakestore links` and `ant ls`.
-	// It emits page stubs, so every listed member is itself an addressable
-	// fakestore://page/ URI a host can follow.
-	kit.Handle(app, kit.OpMeta{Name: "links", Group: "read", List: true,
-		Summary: "List the pages a page links to", URIType: "page",
-		Args: []kit.Arg{{Name: "ref", Help: "page path or URL"}}}, listLinks)
+	// product: fetch a single product by numeric ID.
+	kit.Handle(app, kit.OpMeta{
+		Name: "product", Group: "read", Single: true,
+		Summary: "Get a product by ID", URIType: "product", Resolver: true,
+		Args: []kit.Arg{{Name: "id", Help: "product ID"}},
+	}, getProduct)
+
+	// categories: list all product categories.
+	kit.Handle(app, kit.OpMeta{
+		Name: "categories", Group: "read", List: true,
+		Summary: "List all product categories", URIType: "category",
+	}, listCategories)
 }
 
-// newClient builds the client from the host-resolved config, so a host and the
-// standalone binary pace and identify themselves the same way.
+// newClient builds the client from the host-resolved config.
 func newClient(_ context.Context, cfg kit.Config) (any, error) {
 	c := NewClient()
 	if cfg.UserAgent != "" {
@@ -88,40 +90,53 @@ func newClient(_ context.Context, cfg kit.Config) (any, error) {
 }
 
 // --- inputs ---
-//
-// Each handler takes a typed input struct. kit fills the fields from the tags:
-// kit:"arg" is a positional argument, kit:"flag,inherit" binds the framework's
-// shared flag of the same name, and kit:"inject" receives the client newClient
-// builds.
 
-type pageRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
+type productsInput struct {
+	Limit    int     `kit:"flag,inherit" help:"max products" default:"20"`
+	Sort     string  `kit:"flag" help:"sort direction: asc|desc"`
+	Category string  `kit:"flag" help:"category filter"`
+	Client   *Client `kit:"inject"`
+}
+
+type productInput struct {
+	ID     int     `kit:"arg" help:"product ID"`
 	Client *Client `kit:"inject"`
 }
 
-type listRef struct {
-	Ref    string  `kit:"arg" help:"page path or URL"`
-	Limit  int     `kit:"flag,inherit" help:"max results"`
+type categoriesInput struct {
 	Client *Client `kit:"inject"`
 }
 
 // --- handlers ---
 
-func getPage(ctx context.Context, in pageRef, emit func(*Page) error) error {
-	p, err := in.Client.GetPage(ctx, pagePath(in.Ref))
+func listProducts(ctx context.Context, in productsInput, emit func(*Product) error) error {
+	products, err := in.Client.ListProducts(ctx, in.Limit, in.Sort, in.Category)
+	if err != nil {
+		return mapErr(err)
+	}
+	for i := range products {
+		if err := emit(&products[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func getProduct(ctx context.Context, in productInput, emit func(*Product) error) error {
+	p, err := in.Client.GetProduct(ctx, in.ID)
 	if err != nil {
 		return mapErr(err)
 	}
 	return emit(p)
 }
 
-func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
-	pages, err := in.Client.PageLinks(ctx, pagePath(in.Ref), in.Limit)
+func listCategories(ctx context.Context, in categoriesInput, emit func(*Category) error) error {
+	cats, err := in.Client.ListCategories(ctx)
 	if err != nil {
 		return mapErr(err)
 	}
-	for _, p := range pages {
-		if err := emit(p); err != nil {
+	for i := range cats {
+		if err := emit(&cats[i]); err != nil {
 			return err
 		}
 	}
@@ -130,44 +145,90 @@ func listLinks(ctx context.Context, in listRef, emit func(*Page) error) error {
 
 // --- Resolver: the URI-native string functions, pure and network-free ---
 
-// Classify turns any accepted input — a bare path or a full fakestore.com URL —
-// into the canonical (type, id), so `ant resolve` and `ant url` touch no network.
+// Classify turns any accepted input — a bare product ID, a category name, or a
+// full fakestoreapi.com URL — into the canonical (type, id).
+//
+//   - All digits → ("product", id)
+//   - Looks like a category name (letters/spaces/apostrophes) → ("category", input)
+//   - Otherwise → ("query", input)
 func (Domain) Classify(input string) (uriType, id string, err error) {
-	id = pagePath(input)
-	if id == "" {
-		return "", "", errs.Usage("unrecognized fakestore reference: %q", input)
+	input = strings.TrimSpace(input)
+	if input == "" {
+		return "", "", errs.Usage("empty fakestore reference")
 	}
-	return "page", id, nil
+
+	// Strip a full URL.
+	for _, prefix := range []string{
+		"https://" + Host + "/products/category/",
+		"http://" + Host + "/products/category/",
+	} {
+		if strings.HasPrefix(input, prefix) {
+			return "category", strings.TrimPrefix(input, prefix), nil
+		}
+	}
+	for _, prefix := range []string{
+		"https://" + Host + "/products/",
+		"http://" + Host + "/products/",
+	} {
+		if strings.HasPrefix(input, prefix) {
+			rest := strings.TrimPrefix(input, prefix)
+			// if rest is numeric it's a product id
+			if isNumeric(rest) {
+				return "product", rest, nil
+			}
+			return "category", rest, nil
+		}
+	}
+
+	// Bare numeric → product id
+	if isNumeric(input) {
+		return "product", input, nil
+	}
+
+	// Looks like a category name (only letters, spaces, apostrophes/hyphens)
+	if isCategoryLike(input) {
+		return "category", input, nil
+	}
+
+	return "query", input, nil
 }
 
-// Locate is the inverse: the live https URL for a (type, id).
+// Locate returns the live https URL for a (type, id).
 func (Domain) Locate(uriType, id string) (string, error) {
-	if uriType != "page" {
+	switch uriType {
+	case "product":
+		return fmt.Sprintf("%s/products/%s", BaseURL, id), nil
+	case "category":
+		return fmt.Sprintf("%s/products/category/%s", BaseURL, id), nil
+	default:
 		return "", errs.Usage("fakestore has no resource type %q", uriType)
 	}
-	return BaseURL + "/" + strings.Trim(id, "/"), nil
 }
 
 // --- helpers ---
 
-// pagePath turns any accepted input into the canonical page id: the path of a
-// full URL on this host, or a bare path with its slashes trimmed.
-func pagePath(input string) string {
-	input = strings.TrimSpace(input)
-	if u, err := url.Parse(input); err == nil && (u.Scheme == "http" || u.Scheme == "https") {
-		return strings.Trim(u.Path, "/")
+// isNumeric returns true if s is a non-empty string of ASCII digits.
+func isNumeric(s string) bool {
+	if s == "" {
+		return false
 	}
-	return strings.Trim(input, "/")
+	_, err := strconv.Atoi(s)
+	return err == nil
 }
 
-// mapErr converts a library error into the kit error kind that carries the right
-// exit code, so a host renders the same outcomes the standalone binary does. As
-// you add sentinel errors to the library, map them here, for example:
-//
-//	case errors.Is(err, ErrNotFound):
-//		return errs.NotFound("%s", err.Error())
-//	case errors.Is(err, ErrRateLimited):
-//		return errs.RateLimited("%s", err.Error())
+// isCategoryLike returns true for strings that look like a category name:
+// only letters, digits, spaces, apostrophes, and hyphens.
+func isCategoryLike(s string) bool {
+	for _, r := range s {
+		if !unicode.IsLetter(r) && !unicode.IsDigit(r) && r != ' ' && r != '\'' && r != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// mapErr converts a library error into the kit error kind that carries the
+// right exit code.
 func mapErr(err error) error {
 	return err
 }
